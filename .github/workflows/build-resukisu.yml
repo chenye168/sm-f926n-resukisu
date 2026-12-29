@@ -1,0 +1,84 @@
+name: SM-F926N KYD9 kernel
+on:
+  workflow_dispatch:
+    inputs:
+      enable_ksu:
+        description: Build BakaSU v1.0.0 + SUSFS v2.4.0 + path_umount + TMPFS_XATTR (uncheck for stock control)
+        default: true
+        type: boolean
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      MODE: ${{ inputs.enable_ksu && 'ksu' || 'stock' }}
+      JOBS: "4"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          # The two source trees and ThinLTO outputs need more than 10 GiB.
+          if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
+            sudo rm -rf -- /usr/local/lib/android/sdk /usr/share/dotnet
+          fi
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential cpio curl flex git kmod \
+            libelf-dev libssl-dev lz4 patch perl python3 python-is-python3 rsync unzip xz-utils
+          # ThinLTO peaks during the final vmlinux link on smaller runners.
+          if (( $(awk '/SwapTotal/ {print $2}' /proc/meminfo) < 4194304 )); then
+            swap="$RUNNER_TEMP/kyd9.swap"
+            sudo install -m 600 /dev/null "$swap"
+            sudo fallocate -l 4G "$swap"
+            sudo mkswap "$swap"
+            sudo swapon "$swap"
+          fi
+          df -h .
+          free -h
+      - name: Test offline checks
+        run: |
+          for file in scripts/*.sh; do bash -n "$file"; done
+          python3 -m unittest discover -s tests -v
+      - name: Prepare fresh SM-F926N KYD9 source and toolchain
+        run: bash scripts/prepare.sh
+      - name: Integrate BakaSU v1.0.0 + SUSFS v2.4.0 + path_umount
+        if: inputs.enable_ksu
+        run: bash scripts/integrate.sh
+      - name: Build Image and verify ABI and config
+        shell: bash
+        run: |
+          set -o pipefail
+          bash scripts/build.sh "$MODE" build 2>&1 | tee build.log
+      - name: Collect diagnostics even if a check fails
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p report
+          out="kernel_workspace/out-$MODE"
+          for f in .config embedded.config include/config/kernel.release Module.symvers System.map modules.order hooks-required.txt hooks-defined.txt; do
+            name=${f##*/}
+            if [ -f "$out/$f" ]; then cp "$out/$f" "report/${name#.}"; fi
+          done
+          if [ -s "$out/arch/arm64/boot/Image" ]; then
+            (cd "$out/arch/arm64/boot" && sha256sum Image) > report/Image.sha256
+          fi
+          if [ -f build.log ]; then cp build.log report/; fi
+          printf '%s\n' "$GITHUB_SHA" > report/commit.txt
+          echo "SM-F926N / F926NKSU7KYD9 / $MODE" >> "$GITHUB_STEP_SUMMARY"
+          echo "Kernel build and ABI checks only. No hardware boot test." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: KYD9-${{ env.MODE }}-diagnostics-${{ github.run_number }}
+          path: report/
+          if-no-files-found: error
+      - name: Upload raw Image only after all gates pass
+        uses: actions/upload-artifact@v4
+        with:
+          name: KYD9-${{ env.MODE }}-Image-${{ github.run_number }}
+          path: kernel_workspace/out-${{ env.MODE }}/arch/arm64/boot/Image
+          if-no-files-found: error

@@ -1,0 +1,10 @@
+ksu_handle_execveat
+ksu_handle_execveat_sucompat
+ksu_handle_faccessat
+ksu_handle_input_handle_event
+ksu_handle_post_execveat_sucompat
+ksu_handle_setresuid
+ksu_handle_stat
+ksu_handle_sys_read
+ksu_handle_sys_reboot
+ksu_handle_vfs_fstat
