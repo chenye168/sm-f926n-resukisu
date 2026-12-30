@@ -76,6 +76,14 @@ KEEP_SYMBOL_NO_TAIL struct user_struct *gphook_find_user(kuid_t uid)
 #define syscall_lookup(name) kallsyms_lookup_name(name)
 #endif
 
+/*
+ * Set before the first kernel syscall call site is touched.  Even if that
+ * patching attempt later reports an error after partially writing, or a
+ * thread entered our text after a successful earlier patch, the loader must
+ * keep this module resident rather than free text that may still be in use.
+ */
+static bool raw_kernel_callsite_live;
+
 static __init int getpriority_hook_init_impl(void)
 {
 	uintptr_t symbol_addr = kallsyms_lookup_name("find_user");
@@ -105,6 +113,7 @@ static __init int getpriority_hook_init_impl(void)
 	if (!callsite)
 		return -ENOENT;
 
+	raw_kernel_callsite_live = true;
 	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), symbol_addr, (uintptr_t)&gphook_find_user);
 	if (ret)
 		return ret;
@@ -113,6 +122,7 @@ static __init int getpriority_hook_init_impl(void)
 	if (!callsite)
 		return -ENOENT;
 
+	raw_kernel_callsite_live = true;
 	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), symbol_addr, (uintptr_t)&gphook_find_user);
 	if (ret)
 		return ret;
@@ -121,6 +131,7 @@ static __init int getpriority_hook_init_impl(void)
 	if (!callsite)
 		return -ENOENT;
 
+	raw_kernel_callsite_live = true;
 	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), symbol_addr, (uintptr_t)&gphook_find_user);
 	if (ret)
 		return ret;
@@ -129,6 +140,7 @@ static __init int getpriority_hook_init_impl(void)
 	if (!callsite)
 		return -ENOENT;
 
+	raw_kernel_callsite_live = true;
 	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), symbol_addr, (uintptr_t)&gphook_find_user);
 	if (ret)
 		return ret;

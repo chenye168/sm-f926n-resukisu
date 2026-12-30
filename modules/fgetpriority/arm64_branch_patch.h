@@ -191,8 +191,24 @@ start_scan:
 
 	int res = aarch64_insn_patch_text(arr_addr, arr_insn, 1);
 	pr_info("%s: patched callsite: 0x%lx ret: %d\n", __func__, curr_addr, res);
-	if (res)
+	if (res) {
+		uint32_t after;
+
+		/*
+		 * On failure the 5.4 text patcher does not roll back writes it
+		 * already made.  A failed return is therefore not proof that
+		 * this instruction stayed untouched.  Read it back and journal
+		 * the original whenever it changed or cannot be inspected, so
+		 * the installer's rollback also restores this site.
+		 */
+		if (copy_from_kernel_nofault(&after, (void *)curr_addr, sizeof(after)) ||
+		    after != raw_instruction) {
+			arm64_patch_journal[arm64_patch_journal_count].addr = curr_addr;
+			arm64_patch_journal[arm64_patch_journal_count].original = raw_instruction;
+			arm64_patch_journal_count++;
+		}
 		return res;
+	}
 
 	arm64_patch_journal[arm64_patch_journal_count].addr = curr_addr;
 	arm64_patch_journal[arm64_patch_journal_count].original = raw_instruction;

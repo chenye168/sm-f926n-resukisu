@@ -329,6 +329,11 @@ static int __init fgetpriority_init(void)
 		goto done;
 
 	pr_info("init: kp fallback failed! ret: %d\n", ret);
+	if (raw_kernel_callsite_live) {
+		pr_emerg("fgetpriority: hooks unavailable; keeping module resident so text a thread may still execute is never freed\n");
+		ret = 0;
+		goto done;
+	}
 	return ret;
 
 done:;
