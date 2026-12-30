@@ -697,12 +697,65 @@ static void arm_tw(struct callback_head *head)
 }
 
 // task_work_add()'s last argument was a bool before 5.10 and TWA_RESUME since:
-// both mean "run it on the next return to user space".
+// both mean "run it on the next return to user space". The prototype is also
+// spelled out here because vendor kernels such as Samsung's 5.4 KYD9 do not
+// export task_work_add to modules: modpost only warns (KBUILD_MODPOST_WARN)
+// and the loader then refuses the module with an unknown symbol. Resolve the
+// address at load time with a temporary kprobe on the symbol instead
+// (register_kprobe is exported; kallsyms_lookup_name is not).
+//
+// CFI_CLANG is not permissive and task_work_add has no .cfi_jt thunk, so the
+// indirect call has to sit in a __nocfi wrapper; the typedef must still match
+// the running kernel exactly (enum since 5.10, plain bool before).
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 #define RKPVB_TWA TWA_RESUME
+typedef int (*rkpvb_twa_add_fn)(struct task_struct *task,
+				struct callback_head *work,
+				enum task_work_notify_mode notify);
 #else
 #define RKPVB_TWA true
+typedef int (*rkpvb_twa_add_fn)(struct task_struct *task,
+				struct callback_head *work, bool notify);
 #endif
+#ifndef __nocfi
+#define __nocfi
+#endif
+#ifdef CONFIG_KPROBES
+static rkpvb_twa_add_fn rkpvb_twa_add;
+#endif
+
+// Must be called once from init before any hook can queue a task_work.
+static int rkpvb_resolve_twa_add(void)
+{
+#ifdef CONFIG_KPROBES
+	struct kprobe kp = { .symbol_name = "task_work_add" };
+	int ret;
+
+	ret = register_kprobe(&kp);
+	if (ret)
+		return ret;
+	unregister_kprobe(&kp);
+	rkpvb_twa_add = (rkpvb_twa_add_fn)(unsigned long)kp.addr;
+	return rkpvb_twa_add ? 0 : -ENOENT;
+#else
+	return 0;
+#endif
+}
+
+// -ENOENT here means the caller still owns (and must free) the work item and
+// must undo its pending_tw reference, exactly as for any other error.
+static __nocfi int rkpvb_do_twa_add(struct task_struct *task,
+				    struct callback_head *work)
+{
+#ifdef CONFIG_KPROBES
+	if (unlikely(!rkpvb_twa_add))
+		return -ENOENT;
+	return ((rkpvb_twa_add_fn)(unsigned long)rkpvb_twa_add)(task, work,
+							       RKPVB_TWA);
+#else
+	return task_work_add(task, work, RKPVB_TWA);
+#endif
+}
 
 static void queue_arm(struct task_struct *task)
 {
@@ -714,7 +767,7 @@ static void queue_arm(struct task_struct *task)
 		return;
 	init_task_work(tw, arm_tw);
 	atomic_inc(&pending_tw);
-	if (task_work_add(task, tw, RKPVB_TWA)) {    // task is dying; nothing to do
+	if (rkpvb_do_twa_add(task, tw)) {            // task is dying; nothing to do
 		atomic_dec(&pending_tw);
 		kfree(tw);
 	}
@@ -837,7 +890,7 @@ static void mfr_maybe_queue(kuid_t uid)
 	w->idx = idx;
 	init_task_work(&w->cb, mfr_tw);
 	atomic_inc(&pending_tw);
-	if (task_work_add(current, &w->cb, RKPVB_TWA)) {
+	if (rkpvb_do_twa_add(current, &w->cb)) {
 		atomic_dec(&pending_tw);
 		kfree(w);
 	}
@@ -1215,6 +1268,11 @@ static int __init rkpvb_init(void)
 	if (duck_uid < 0 && !apps_n && !mfr_cfg && !mfr_pending) {
 		pr_err(RKPVB_TAG "no app to patch: Duck is not installed, no app was picked and no manufacturer given\n");
 		return -EINVAL;
+	}
+	ret = rkpvb_resolve_twa_add();
+	if (ret) {
+		pr_err(RKPVB_TAG "cannot resolve task_work_add: %d\n", ret);
+		return ret;
 	}
 	mutex_lock(&cfg_lock);
 
