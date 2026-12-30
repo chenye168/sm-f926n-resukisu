@@ -1,0 +1,55 @@
+name: KYD9 out-of-tree modules
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'modules/**'
+      - 'scripts/build-kmods.sh'
+      - '.github/workflows/km-build.yml'
+permissions:
+  contents: read
+
+jobs:
+  kmods:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      JOBS: "4"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo rm -rf -- /usr/local/lib/android/sdk /usr/share/dotnet
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential cpio curl flex git kmod \
+            libelf-dev libssl-dev lz4 patch perl python3 python-is-python3 rsync unzip xz-utils
+          df -h . ; free -h
+      - name: Prepare SM-F926N KYD9 source and toolchain
+        run: bash scripts/prepare.sh
+      - name: Integrate BakaSU + SUSFS (patched headers as on phone)
+        run: bash scripts/integrate.sh
+      - name: Configure kernel and prepare module build tree
+        shell: bash
+        run: bash scripts/build.sh ksu config 2>&1 | tee config.log
+      - name: Build rkpvb, fgetpriority, nomount for 5.4
+        run: bash scripts/build-kmods.sh
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p report
+          for f in prepare-modules.log build-rkpvb.log build-fgetpriority.log build-nomount.log config.log artifacts/build-info.txt; do
+            [[ -f $f ]] && cp "$f" report/
+          done
+          [[ -f kernel_workspace/out-ksu/include/generated/utsrelease.h ]] && cp kernel_workspace/out-ksu/include/generated/utsrelease.h report/
+          [[ -f kernel_workspace/out-ksu/include/config/kernel.release ]] && cp kernel_workspace/out-ksu/include/config/kernel.release report/
+          cat report/build-info.txt >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kmods-KYD9-5.4-${{ github.run_number }}
+          path: |
+            artifacts/
+            report/
+          if-no-files-found: warn
