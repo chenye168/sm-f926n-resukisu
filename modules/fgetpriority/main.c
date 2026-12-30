@@ -182,6 +182,23 @@ found_candidate:;
 
 static int resolve_init_user_ns(void);
 
+/*
+ * On a CFI+LTO arm64 module, taking &sprint_symbol makes the compiler emit a
+ * reference to this module's local sprint_symbol.cfi_jt trampoline, not to
+ * the kernel's sprint_symbol.  bootstrap_kallsyms_lookup_name() would then
+ * scan around module text instead of kernel text.  Use a PC-relative
+ * assembly reference so the module loader resolves the real kernel symbol.
+ */
+static uintptr_t __nocfi sprint_symbol_kernel_addr(void)
+{
+	uintptr_t addr;
+
+	asm volatile("adrp %0, sprint_symbol\n\t"
+		     "add %0, %0, :lo12:sprint_symbol"
+		     : "=r" (addr));
+	return addr;
+}
+
 static int bootstrap_module(void)
 {
 	/**
@@ -208,7 +225,7 @@ static int bootstrap_module(void)
 
 bootstrap:;
 	constexpr char sym[] = "sprint_symbol";
-	uintptr_t addr = (uintptr_t)&sprint_symbol;
+	uintptr_t addr = sprint_symbol_kernel_addr();
 	pr_info("%s: %s @ 0x%lx \n", __func__, sym, addr);
 	int err = bootstrap_kallsyms_lookup_name(addr);
 	if (err)
