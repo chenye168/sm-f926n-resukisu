@@ -11,54 +11,6 @@
 #ifndef __H_ARM64_BRANCH_PATCH
 #define __H_ARM64_BRANCH_PATCH
 
-/*
- * Journal every instruction changed by the raw hook installer.  If any later
- * step fails we must put all earlier call sites back before returning an
- * error: the module loader would otherwise free our text while the kernel
- * still branches into it.
- */
-#define ARM64_PATCH_JOURNAL_MAX 64
-struct arm64_patch_record {
-	uintptr_t addr;
-	u32 original;
-};
-
-static struct arm64_patch_record arm64_patch_journal[ARM64_PATCH_JOURNAL_MAX];
-static unsigned int arm64_patch_journal_count;
-
-static void arm64_patch_journal_reset(void)
-{
-	arm64_patch_journal_count = 0;
-}
-
-static int arm64_patch_journal_rollback(void)
-{
-	unsigned int i;
-	int failed = 0;
-
-	for (i = arm64_patch_journal_count; i > 0; i--) {
-		struct arm64_patch_record *rec = &arm64_patch_journal[i - 1];
-		void *arr_addr[] = { (void *)rec->addr };
-		uint32_t arr_insn[] = { rec->original };
-		int res = aarch64_insn_patch_text(arr_addr, arr_insn, 1);
-
-		if (res) {
-			pr_err("%s: failed to restore 0x%lx: %d\n",
-			       __func__, rec->addr, res);
-			failed = res;
-		} else {
-			pr_info("%s: restored 0x%lx\n", __func__, rec->addr);
-		}
-	}
-
-	if (!failed) {
-		pr_info("%s: rolled back %u text patch(es)\n", __func__,
-			arm64_patch_journal_count);
-		arm64_patch_journal_count = 0;
-	}
-	return failed;
-}
-
 #include <linux/version.h>
 #include <linux/uaccess.h>
 #include <asm/insn.h>
@@ -100,7 +52,9 @@ __weak s32 aarch64_get_branch_offset(u32 insn)
  * NOTES:
  * - both symbol_addr and hook_addr must be inside +/-128MB ptrdiff to callsite! else ret -ERANGE
  * - if target bl not found within target_width, ret -ENOENT
- * - returns 0 on success.
+ * - returns 0 only when at least one callsite was found and every patched
+ *   callsite succeeded; returns the patch error otherwise. On error, earlier
+ *   callsites patched in this scan are left redirected and must be restored.
  * - preserves instruction type (e.g., 'BL' becomes a 'BL' to the hook, and 'B' becomes a 'B' to the hook).
  * 
  */
@@ -109,8 +63,14 @@ __weak s32 aarch64_get_branch_offset(u32 insn)
 #define BRANCH_TYPE_B_OR_BL	3
 nodiscard static noinline int arm64_branch_patch(uintptr_t target_callsite, ptrdiff_t target_width, uintptr_t symbol_addr, uintptr_t hook_addr, uint8_t type)
 {
-	if (!target_callsite || !symbol_addr) {
-		pr_info("%s: no callsite or symbol addr specified!\n", __func__);
+	if (!target_callsite || !symbol_addr || !hook_addr) {
+		pr_info("%s: no callsite, symbol or hook addr specified!\n", __func__);
+		return -EINVAL;
+	}
+
+	if (target_width <= 0) {
+		pr_info("%s: invalid scan width %ld for callsite 0x%lx!\n",
+			__func__, target_width, target_callsite);
 		return -EINVAL;
 	}
 
@@ -168,17 +128,11 @@ start_scan:
 
 	ptrdiff_t delta = hook_addr - curr_addr;
 	if (__builtin_labs(delta) >= bl_max_delta) {
-		__builtin_unreachable(); // see range check above
 		pr_info("%s: callsite 0x%lx to hook 0x%lx out of range! (delta: %ld bytes)\n",  __func__, curr_addr, hook_addr, delta);
 		return -ERANGE;
 	}
 
 	pr_info("%s: callsite 0x%lx to hook 0x%lx inside range! (delta: %ld bytes)\n",  __func__, curr_addr, hook_addr, delta);
-
-	if (arm64_patch_journal_count >= ARM64_PATCH_JOURNAL_MAX) {
-		pr_err("%s: patch journal is full\n", __func__);
-		return -ENOSPC;
-	}
 
 	uint32_t insn;
 	if (aarch64_insn_is_bl(raw_instruction))
@@ -191,28 +145,8 @@ start_scan:
 
 	int res = aarch64_insn_patch_text(arr_addr, arr_insn, 1);
 	pr_info("%s: patched callsite: 0x%lx ret: %d\n", __func__, curr_addr, res);
-	if (res) {
-		uint32_t after;
-
-		/*
-		 * On failure the 5.4 text patcher does not roll back writes it
-		 * already made.  A failed return is therefore not proof that
-		 * this instruction stayed untouched.  Read it back and journal
-		 * the original whenever it changed or cannot be inspected, so
-		 * the installer's rollback also restores this site.
-		 */
-		if (copy_from_kernel_nofault(&after, (void *)curr_addr, sizeof(after)) ||
-		    after != raw_instruction) {
-			arm64_patch_journal[arm64_patch_journal_count].addr = curr_addr;
-			arm64_patch_journal[arm64_patch_journal_count].original = raw_instruction;
-			arm64_patch_journal_count++;
-		}
+	if (res)
 		return res;
-	}
-
-	arm64_patch_journal[arm64_patch_journal_count].addr = curr_addr;
-	arm64_patch_journal[arm64_patch_journal_count].original = raw_instruction;
-	arm64_patch_journal_count++;
 	patched++;
 
 step_up:

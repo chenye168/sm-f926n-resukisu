@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/* Modified by chenen-droid, 2026 (fgetpriority-next fork). */
 /*
  * Copyright (C) 2026 \xx
  *
@@ -72,20 +73,33 @@ static int compat_kallsyms_lookup_size_offset(unsigned long addr, unsigned long 
 
 	char *c_sz = strchr(buf, '/');
 	if (!c_sz)
-		return 0;		
+		return 0;
 
-	if (kstrtoul(c_sz + 1, 0, &u_sz))
-		return 0;		
+	// symbol may be followed by " [module]" in sprint_symbol output
+	char *sz_str = c_sz + 1;
+	char *sz_end = sz_str;
+	while (*sz_end && *sz_end > ' ' && *sz_end != '[')
+		sz_end++;
+	*sz_end = '\0';
+
+	if (kstrtoul(sz_str, 0, &u_sz))
+		return 0;
 
 	// null '/', strtok called back.
 	c_sz[0] = 0;
 
 	char *c_off = strchr(buf, '+');
 	if (!c_off)
-		return 0;	
+		return 0;
 
-	if (kstrtoul(c_off + 1, 0, &u_off))
-		return 0;		
+	char *off_str = c_off + 1;
+	char *off_end = off_str;
+	while (*off_end && *off_end > ' ')
+		off_end++;
+	*off_end = '\0';
+
+	if (kstrtoul(off_str, 0, &u_off))
+		return 0;
 
 //	pr_info("symbol_size: %zu \n", u_sz);
 //	pr_info("symbol_offset: %zu \n", u_off);
@@ -180,25 +194,6 @@ found_candidate:;
 	return 0;
 }
 
-static int resolve_init_user_ns(void);
-
-/*
- * On a CFI+LTO arm64 module, taking &sprint_symbol makes the compiler emit a
- * reference to this module's local sprint_symbol.cfi_jt trampoline, not to
- * the kernel's sprint_symbol.  bootstrap_kallsyms_lookup_name() would then
- * scan around module text instead of kernel text.  Use a PC-relative
- * assembly reference so the module loader resolves the real kernel symbol.
- */
-static uintptr_t __nocfi sprint_symbol_kernel_addr(void)
-{
-	uintptr_t addr;
-
-	asm volatile("adrp %0, sprint_symbol\n\t"
-		     "add %0, %0, :lo12:sprint_symbol"
-		     : "=r" (addr));
-	return addr;
-}
-
 static int bootstrap_module(void)
 {
 	/**
@@ -225,7 +220,7 @@ static int bootstrap_module(void)
 
 bootstrap:;
 	constexpr char sym[] = "sprint_symbol";
-	uintptr_t addr = sprint_symbol_kernel_addr();
+	uintptr_t addr = (uintptr_t)&sprint_symbol;
 	pr_info("%s: %s @ 0x%lx \n", __func__, sym, addr);
 	int err = bootstrap_kallsyms_lookup_name(addr);
 	if (err)
@@ -240,10 +235,6 @@ resolve:
 		return -ENOENT;
 
 	smp_mb();
-
-	int r = resolve_init_user_ns();
-	if (r)
-		return r;
 
 	return 0;
 }
@@ -271,17 +262,22 @@ static __nocfi void __unregister_kprobe(struct kprobe *p)
 }
 #define unregister_kprobe __unregister_kprobe
 
-static size_t get_ksym_size(uintptr_t symbol_addr, size_t retfail)
+static size_t get_ksym_size(uintptr_t symbol_addr)
 {
 	unsigned long offset = 0;
 	unsigned long symbolsize = 0;
 
-	// means lookup failed, just return retfail
-	if (!kallsyms_lookup_size_offset(symbol_addr, &symbolsize, &offset))
-		return retfail;		
+	if (!kallsyms_lookup_size_offset(symbol_addr, &symbolsize, &offset)) {
+		pr_info("%s: failed to resolve symbol size for 0x%lx\n",
+			__func__, symbol_addr);
+		return 0;
+	}
 
-	if (!symbolsize && !offset)
-		return retfail;
+	if (!symbolsize) {
+		pr_info("%s: zero symbol size for 0x%lx (offset 0x%lx)\n",
+			__func__, symbol_addr, offset);
+		return 0;
+	}
 
 	return symbolsize;
 }
@@ -303,8 +299,30 @@ __weak long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
 }
 #endif
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
+/*
+ * KYD9 5.4 backport: copy_from_user_nofault() only appeared in 5.8.
+ * Repeated usage checks all treat nonzero as failure, so bytes-not-copied
+ * and -EFAULT are equivalent for the callers here (routine.h cmdline read).
+ * The access stays in USER_DS and disables page faults; the __copy_from_user
+ * fixup returns the number of bytes left uncopied instead of oopsing.
+ */
+__weak long copy_from_user_nofault(void *dst, const void __user *src, size_t size)
+{
+	long ret;
+
+	pagefault_disable();
+	ret = __copy_from_user_inatomic(dst, src, size);
+	pagefault_enable();
+	return ret ? -EFAULT : 0;
+}
+#endif
+
 #include "arch.h"
 #include "arm64_branch_patch.h"
+#include "conflict.c"
+#include "policy.c"
+#include "tag.c"
 #include "routine.h"
 #include "routine_kp.c"
 #include "routine_raw.c"
@@ -318,10 +336,23 @@ static int __init fgetpriority_init(void)
 	if (err)
 		return err;
 #endif
-	int ret = getpriority_hook_init();
+	int ret = fgp_conflict_init();
+	if (ret) {
+		pr_err("init: conflict guard failed: %d\n", ret);
+		return ret;
+	}
+	ret = fgp_policy_init();
+	if (ret) {
+		fgp_conflict_exit();
+		return ret;
+	}
+
+	ret = getpriority_hook_init();
 	pr_info("init: ret: %d\n", ret);
-	if (!ret)
+	if (!ret) {
+		fgp_tag_prime();
 		goto done;
+	}
 
 	pr_info("init: raw branch patching fail! falling back to kprobes!\n");
 	ret = getpriority_kp_init();
@@ -329,28 +360,60 @@ static int __init fgetpriority_init(void)
 		goto done;
 
 	pr_info("init: kp fallback failed! ret: %d\n", ret);
-	if (raw_kernel_callsite_live) {
-		pr_emerg("fgetpriority: hooks unavailable; keeping module resident so text a thread may still execute is never freed\n");
+#ifdef MODULE
+	if (raw_hooks_residual()) {
+		pr_err("init: raw hooks still active, keeping module loaded\n");
 		ret = 0;
 		goto done;
 	}
+#endif
+	fgp_policy_exit();
+	fgp_conflict_exit();
 	return ret;
 
 done:;
 #ifdef MODULE
 	mod_kobj_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
+	/*
+	 * Hooks in this module are reached through patched syscall branches that
+	 * hold no module reference. Pin the module so rmmod cannot free code an
+	 * in-flight syscall may still execute; updates/removal take effect after
+	 * a reboot.
+	 */
+	try_module_get(THIS_MODULE);
 #endif
 	pr_info("init: ok!\n");
 	return ret;
 }
 
+static void __exit fgetpriority_exit(void)
+{
+#ifdef MODULE
+	int r = getpriority_hook_exit();
+	if (r)
+		pr_err("%s: hook cleanup incomplete: %d\n", __func__, r);
+
+	getpriority_kp_exit();
+	fgp_tag_enable(false);
+	fgp_policy_exit();
+	fgp_conflict_exit();
+
+	int ret = kobject_add(&THIS_MODULE->mkobj.kobj, mod_kobj_parent_backup, "%s", THIS_MODULE->name);
+	if (ret)
+		pr_err("%s: kobject_add failed: %d\n", __func__, ret);
+
+	pr_info("exit: Goodbye!\n");
+	return;
+
+#else /* ! MODULE */
+	__builtin_trap();
+	__builtin_unreachable();
+#endif /* ! MODULE */
+}
+
 module_init(fgetpriority_init);
-/*
- * Deliberately no module_exit: live syscall branches can enter this module's
- * text after stop_machine() restores a call site.  rmmod therefore returns
- * EBUSY and the module is removed by rebooting instead of risking UAF.
- */
+module_exit(fgetpriority_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("xx");
