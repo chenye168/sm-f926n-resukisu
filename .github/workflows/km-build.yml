@@ -4,7 +4,9 @@ on:
   push:
     paths:
       - 'modules/**'
+      - 'kyd9-authority/**'
       - 'scripts/build-kmods.sh'
+      - 'scripts/verify-kmod-versions.py'
       - '.github/workflows/km-build.yml'
 permissions:
   contents: read
@@ -35,6 +37,10 @@ jobs:
         run: bash scripts/build.sh ksu config 2>&1 | tee config.log
       - name: Build rkpvb, fgetpriority, nomount for 5.4
         run: bash scripts/build-kmods.sh
+      - name: Verify real KYD9 MODVERSIONS CRCs in every module
+        run: |
+          python3 scripts/verify-kmod-versions.py kyd9-authority/Module.symvers \
+            artifacts/rkpvb.ko artifacts/fgetpriority.ko artifacts/nomount.ko
       - name: Collect logs
         if: always()
         run: |

@@ -25,18 +25,6 @@ static struct kprobe *init_kprobe(const char *name, kprobe_pre_handler_t handler
 	return kp;
 }
 
-static void destroy_kprobe(struct kprobe **kp_ptr)
-{
-	struct kprobe *kp = *kp_ptr;
-	if (!kp)
-		return;
-
-	unregister_kprobe(kp);
-	synchronize_rcu();
-	kfree(kp);
-	*kp_ptr = nullptr;
-}
-
 static struct kprobe *kp_find_user = nullptr;
 
 // struct user_struct *find_user(kuid_t uid)
@@ -57,14 +45,5 @@ static __init int getpriority_kp_init(void)
 		return -EAGAIN;
 
 	pr_info("%s: kp armed: 0x%lx \n", __func__, (uintptr_t)kp_find_user);
-	return 0;
-}
-
-static int getpriority_kp_exit(void)
-{
-	if (!!kp_find_user)
-		pr_info("%s: disarming kp: 0x%lx \n", __func__, (uintptr_t)kp_find_user);
-
-	destroy_kprobe(&kp_find_user);
 	return 0;
 }

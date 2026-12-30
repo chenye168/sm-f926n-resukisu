@@ -76,7 +76,7 @@ KEEP_SYMBOL_NO_TAIL struct user_struct *gphook_find_user(kuid_t uid)
 #define syscall_lookup(name) kallsyms_lookup_name(name)
 #endif
 
-static __init int getpriority_hook_init(void)
+static __init int getpriority_hook_init_impl(void)
 {
 	uintptr_t symbol_addr = kallsyms_lookup_name("find_user");
 	if (!symbol_addr)
@@ -137,48 +137,31 @@ static __init int getpriority_hook_init(void)
 	return ret;
 }
 
-static int getpriority_hook_exit(void)
+static __init int getpriority_hook_init(void)
 {
-	uintptr_t symbol_addr = kallsyms_lookup_name("find_user");
-	if (!symbol_addr)
-		return -ENOENT;
+	int ret;
+	int rollback_ret;
 
-	uintptr_t hook_addr = (uintptr_t)&gphook_find_user;
-	if (!hook_addr)
-		return -ENOENT;
+	arm64_patch_journal_reset();
+	ret = getpriority_hook_init_impl();
+	if (!ret)
+		pr_info("fgetpriority: raw hooks installed (%u text patches); module is non-unloadable\n",
+			arm64_patch_journal_count);
+	if (!ret)
+		return 0;
 
-	// restore callsites
-	uintptr_t callsite = syscall_lookup("sys_getpriority");
-	if (!callsite)
-		return -ENOENT;
-
-	int ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), hook_addr, symbol_addr);
-	if (ret)
-		return ret;
-
-	callsite = syscall_lookup("sys_setpriority");
-	if (!callsite)
-		return -ENOENT;
-
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), hook_addr, symbol_addr);
-	if (ret)
-		return ret;
-
-	callsite = syscall_lookup("sys_ioprio_set");
-	if (!callsite)
-		return -ENOENT;
-
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), hook_addr, symbol_addr);
-	if (ret)
-		return ret;
-
-	callsite = syscall_lookup("sys_ioprio_get");
-	if (!callsite)
-		return -ENOENT;
-
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), hook_addr, symbol_addr);
-	if (ret)
-		return ret;
-
-	return 0;
+	rollback_ret = arm64_patch_journal_rollback();
+	if (rollback_ret) {
+		/*
+		 * Returning failure here would make the loader free text that a
+		 * live syscall branch can still reach.  Stop explicitly instead
+		 * of risking a silent use-after-free.
+		 */
+		pr_emerg("fgetpriority: raw hook init failed (%d) and rollback failed (%d)\n",
+			 ret, rollback_ret);
+		panic("fgetpriority: cannot roll back partial text patches\n");
+	}
+	pr_warn("fgetpriority: raw hook init failed (%d); all partial text patches rolled back, trying kprobes\n",
+		ret);
+	return ret;
 }

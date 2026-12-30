@@ -340,31 +340,12 @@ done:;
 	return ret;
 }
 
-static void __exit fgetpriority_exit(void)
-{
-#ifdef MODULE
-	int ret = kobject_add(&THIS_MODULE->mkobj.kobj, mod_kobj_parent_backup, "%s", THIS_MODULE->name);
-	pr_info("kobject_add ret: %d\n", ret);
-	if (ret)
-		panic("kobj add failed!\n");
-
-	int r = getpriority_hook_exit();
-	if (r)
-		pr_info("%s: ret: %d \n", __func__, r);
-
-	getpriority_kp_exit();
-	pr_info("exit: ignore rmmod dmesg splat. #notabug\n");
-	pr_info("exit: Goodbye!\n");
-	return;
-
-#else /* ! MODULE */
-	__builtin_trap();
-	__builtin_unreachable();
-#endif /* ! MODULE */
-}
-
 module_init(fgetpriority_init);
-module_exit(fgetpriority_exit);
+/*
+ * Deliberately no module_exit: live syscall branches can enter this module's
+ * text after stop_machine() restores a call site.  rmmod therefore returns
+ * EBUSY and the module is removed by rebooting instead of risking UAF.
+ */
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("xx");
